@@ -3,7 +3,7 @@ const {Pool}=require("pg");
 const crypto=require("crypto");
 const path=require("path");
 const app=express();
-app.use(express.json({limit:"1mb"}));
+app.use(express.json({limit:"7mb"}));
 app.use(express.static(__dirname));
 const pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.DATABASE_URL?{rejectUnauthorized:false}:false});
 const sessions=new Set();
@@ -18,7 +18,7 @@ function auth(req,res,next){const token=(req.headers.authorization||"").replace(
 app.get("/api/health",async(req,res)=>{try{await pool.query("SELECT 1");res.json({ok:true,database:"connected"})}catch(e){res.status(503).json({ok:false,database:"unavailable"})}});
 app.get("/api/products",async(req,res)=>{try{const r=await pool.query("SELECT id,name,category,price,description,image_url FROM products WHERE active=true ORDER BY created_at DESC");res.json(r.rows)}catch(e){res.status(500).json({error:"Could not load products"})}});
 app.post("/api/login",(req,res)=>{if(!process.env.ADMIN_PASSWORD)return res.status(503).json({error:"Owner login is not configured yet."});if(req.body.password!==process.env.ADMIN_PASSWORD)return res.status(401).json({error:"Incorrect password"});const token=crypto.randomBytes(32).toString("hex");sessions.add(token);res.json({token})});
-app.post("/api/products",auth,async(req,res)=>{const {name,category,price,description,image_url}=req.body;if(!name||!category||!Number.isFinite(money(price))||money(price)<=0)return res.status(400).json({error:"Enter a product name, category and valid price."});try{const r=await pool.query("INSERT INTO products(name,category,price,description,image_url) VALUES($1,$2,$3,$4,$5) RETURNING *",[String(name).slice(0,120),String(category).slice(0,60),money(price),String(description||"").slice(0,500),String(image_url||"").slice(0,1000)]);res.status(201).json(r.rows[0])}catch(e){res.status(500).json({error:"Could not save product"})}});
+app.post("/api/products",auth,async(req,res)=>{const {name,category,price,description,image_url}=req.body;if(!name||!category||!Number.isFinite(money(price))||money(price)<=0)return res.status(400).json({error:"Enter a product name, category and valid price."});try{const r=await pool.query("INSERT INTO products(name,category,price,description,image_url) VALUES($1,$2,$3,$4,$5) RETURNING *",[String(name).slice(0,120),String(category).slice(0,60),money(price),String(description||"").slice(0,500),String(image_url||"").slice(0,6500000)]);res.status(201).json(r.rows[0])}catch(e){res.status(500).json({error:"Could not save product"})}});
 app.delete("/api/products/:id",auth,async(req,res)=>{try{await pool.query("UPDATE products SET active=false WHERE id=$1",[req.params.id]);res.json({ok:true})}catch(e){res.status(500).json({error:"Could not remove product"})}});
 app.get("/api/orders",auth,async(req,res)=>{try{const r=await pool.query("SELECT * FROM orders ORDER BY created_at DESC LIMIT 200");res.json(r.rows)}catch(e){res.status(500).json({error:"Could not load orders"})}});
 app.patch("/api/orders/:id",auth,async(req,res)=>{const allowed=["New","Confirmed","Paid","Dispatched","Completed","Cancelled"];if(!allowed.includes(req.body.status))return res.status(400).json({error:"Invalid status"});try{const r=await pool.query("UPDATE orders SET status=$1 WHERE id=$2 RETURNING *",[req.body.status,req.params.id]);res.json(r.rows[0]||{})}catch(e){res.status(500).json({error:"Could not update order"})}});
