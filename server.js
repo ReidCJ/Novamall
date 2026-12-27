@@ -8,29 +8,31 @@ app.use(express.static(__dirname));
 const pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.DATABASE_URL?{rejectUnauthorized:false}:false});
 const sessions=new Set();
 const money=n=>Number(n);
-async function notifyWhatsAppNewOrder(order){
- const token=process.env.WHATSAPP_ACCESS_TOKEN;
- const phoneId=process.env.WHATSAPP_PHONE_NUMBER_ID;
- const recipient=process.env.WHATSAPP_TO;
- if(!token||!phoneId||!recipient){console.log("WhatsApp order alerts are not configured; order saved without notification.");return}
- const template=process.env.WHATSAPP_TEMPLATE_NAME||"novamall_new_order";
- const language=process.env.WHATSAPP_TEMPLATE_LANGUAGE||"en";
- const body=[
-  {type:"text",text:String(order.id)},
-  {type:"text",text:String(order.customer_name).slice(0,120)},
-  {type:"text",text:String(order.phone).slice(0,40)},
-  {type:"text",text:"R"+Number(order.total).toFixed(2)}
- ];
+async function notifySmsNewOrder(order,lines){
+ const accountSid=process.env.TWILIO_ACCOUNT_SID;
+ const authToken=process.env.TWILIO_AUTH_TOKEN;
+ const recipient=process.env.SMS_TO;
+ const from=process.env.TWILIO_FROM_NUMBER;
+ const messagingServiceSid=process.env.TWILIO_MESSAGING_SERVICE_SID;
+ if(!accountSid||!authToken||!recipient||(!from&&!messagingServiceSid)){
+  console.log("SMS order alerts are not configured; order saved without notification.");
+  return;
+ }
+ const itemText=(Array.isArray(lines)?lines:[]).map(x=>String(x.name)+" x"+String(x.qty)).join(", ").slice(0,500);
+ const body="NovaMall: New order #"+order.id+". Customer: "+String(order.customer_name).slice(0,100)+". Phone: "+String(order.phone).slice(0,35)+". Items: "+itemText+". Total: R"+Number(order.total).toFixed(2)+". Check your owner dashboard for delivery details.";
+ const params=new URLSearchParams({To:recipient,Body:body});
+ if(messagingServiceSid)params.set("MessagingServiceSid",messagingServiceSid);
+ else params.set("From",from);
  try{
-  const response=await fetch("https://graph.facebook.com/v23.0/"+encodeURIComponent(phoneId)+"/messages",{
+  const response=await fetch("https://api.twilio.com/2010-04-01/Accounts/"+encodeURIComponent(accountSid)+"/Messages.json",{
    method:"POST",
-   headers:{"Authorization":"Bearer "+token,"Content-Type":"application/json"},
-   body:JSON.stringify({messaging_product:"whatsapp",to:recipient,type:"template",template:{name:template,language:{code:language},components:[{type:"body",parameters:body}]}})
+   headers:{"Authorization":"Basic "+Buffer.from(accountSid+":"+authToken).toString("base64"),"Content-Type":"application/x-www-form-urlencoded"},
+   body:params.toString()
   });
   const result=await response.json().catch(()=>({}));
-  if(!response.ok)console.error("WhatsApp order alert failed:",response.status,JSON.stringify(result));
-  else console.log("WhatsApp order alert sent for order",order.id);
- }catch(error){console.error("WhatsApp order alert error:",error.message)}
+  if(!response.ok)console.error("SMS order alert failed:",response.status,JSON.stringify(result));
+  else console.log("SMS order alert sent for order",order.id);
+ }catch(error){console.error("SMS order alert error:",error.message)}
 }
 async function init(){
  await pool.query(`CREATE TABLE IF NOT EXISTS products(id BIGSERIAL PRIMARY KEY,name TEXT NOT NULL,category TEXT NOT NULL,price NUMERIC(12,2) NOT NULL CHECK(price>0),description TEXT DEFAULT '',image_url TEXT DEFAULT '',active BOOLEAN DEFAULT TRUE,created_at TIMESTAMPTZ DEFAULT NOW())`);
@@ -52,7 +54,7 @@ app.get("/api/stats",auth,async(req,res)=>{try{const r=await pool.query("SELECT 
 app.delete("/api/products/:id",auth,async(req,res)=>{try{await pool.query("UPDATE products SET active=false WHERE id=$1",[req.params.id]);res.json({ok:true})}catch(e){res.status(500).json({error:"Could not remove product"})}});
 app.get("/api/orders",auth,async(req,res)=>{try{const r=await pool.query("SELECT * FROM orders ORDER BY created_at DESC LIMIT 200");res.json(r.rows)}catch(e){res.status(500).json({error:"Could not load orders"})}});
 app.patch("/api/orders/:id",auth,async(req,res)=>{const allowed=["New","Confirmed","Paid","Dispatched","Completed","Cancelled"];if(!allowed.includes(req.body.status))return res.status(400).json({error:"Invalid status"});try{const r=await pool.query("UPDATE orders SET status=$1 WHERE id=$2 RETURNING *",[req.body.status,req.params.id]);res.json(r.rows[0]||{})}catch(e){res.status(500).json({error:"Could not update order"})}});
-app.post("/api/orders",async(req,res)=>{const {name,phone,address,notes,items}=req.body;if(!name||!phone||!address||!Array.isArray(items)||!items.length)return res.status(400).json({error:"Please complete your contact and delivery details."});try{const ids=items.map(x=>Number(x.id));const found=await pool.query("SELECT id,name,price FROM products WHERE active=true AND id=ANY($1::bigint[])",[ids]);if(found.rows.length!==new Set(ids).size)return res.status(400).json({error:"A product in your cart is no longer available."});const lines=found.rows.map(p=>{const requested=items.find(x=>Number(x.id)===Number(p.id));const qty=Math.max(1,Math.min(20,Number(requested.qty)||1));return {id:p.id,name:p.name,price:Number(p.price),qty}});const total=lines.reduce((s,x)=>s+x.price*x.qty,0);const r=await pool.query("INSERT INTO orders(customer_name,phone,address,notes,items,total) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,created_at,status,total,customer_name,phone",[String(name).slice(0,120),String(phone).slice(0,40),String(address).slice(0,500),String(notes||"").slice(0,500),JSON.stringify(lines),total]);notifyWhatsAppNewOrder(r.rows[0]);res.status(201).json({id:r.rows[0].id,created_at:r.rows[0].created_at,status:r.rows[0].status,total:r.rows[0].total})}catch(e){res.status(500).json({error:"Order could not be submitted. Please try again."})}});
+app.post("/api/orders",async(req,res)=>{const {name,phone,address,notes,items}=req.body;if(!name||!phone||!address||!Array.isArray(items)||!items.length)return res.status(400).json({error:"Please complete your contact and delivery details."});try{const ids=items.map(x=>Number(x.id));const found=await pool.query("SELECT id,name,price FROM products WHERE active=true AND id=ANY($1::bigint[])",[ids]);if(found.rows.length!==new Set(ids).size)return res.status(400).json({error:"A product in your cart is no longer available."});const lines=found.rows.map(p=>{const requested=items.find(x=>Number(x.id)===Number(p.id));const qty=Math.max(1,Math.min(20,Number(requested.qty)||1));return {id:p.id,name:p.name,price:Number(p.price),qty}});const total=lines.reduce((s,x)=>s+x.price*x.qty,0);const r=await pool.query("INSERT INTO orders(customer_name,phone,address,notes,items,total) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,created_at,status,total,customer_name,phone",[String(name).slice(0,120),String(phone).slice(0,40),String(address).slice(0,500),String(notes||"").slice(0,500),JSON.stringify(lines),total]);notifySmsNewOrder(r.rows[0],lines);res.status(201).json({id:r.rows[0].id,created_at:r.rows[0].created_at,status:r.rows[0].status,total:r.rows[0].total})}catch(e){res.status(500).json({error:"Order could not be submitted. Please try again."})}});
 app.get("*",(req,res)=>res.sendFile(path.join(__dirname,"index.html")));
 const port=process.env.PORT||10000;
 init().then(()=>app.listen(port,"0.0.0.0",()=>console.log("NovaMall running on "+port))).catch(e=>{console.error(e);process.exit(1)});
